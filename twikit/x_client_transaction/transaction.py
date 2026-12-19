@@ -12,10 +12,26 @@ from .interpolate import interpolate
 from .rotation import convert_rotation_to_matrix
 from .utils import float_to_hex, is_odd, base64_encode, handle_x_migration
 
-ON_DEMAND_FILE_REGEX = re.compile(
-    r"""['|\"]{1}ondemand\.s['|\"]{1}:\s*['|\"]{1}([\w]*)['|\"]{1}""", flags=(re.VERBOSE | re.MULTILINE))
 INDICES_REGEX = re.compile(
     r"""(\(\w{1}\[(\d{1,2})\],\s*16\))+""", flags=(re.VERBOSE | re.MULTILINE))
+
+# New "x-web" (Vite) client. The key byte indices live in a lazily imported chunk:
+#   homepage -> entry-client-*.js -> startup-dynamic-*.js
+#            -> import(`./<hash>.js`).then(e=>e.default())  -> indices
+# All file names are content hashes that change on every deploy.
+XWEB_BASE_URL = "https://abs.twimg.com/x-web/x-web/"
+XWEB_ENTRY_REGEX = re.compile(
+    r"""https://abs\.twimg\.com/x-web/x-web/(entry-client[\w.-]*\.js)""")
+XWEB_STARTUP_DYNAMIC_REGEX = re.compile(r"""assets/(startup-dynamic-[\w-]+\.js)""")
+XWEB_TRANSACTION_CHUNK_REGEX = re.compile(
+    r"""import\(\s*[`'"]\./([\w-]+\.js)[`'"]\s*\)\s*\.then\(\s*(\w+)\s*=>\s*\2\.default\(\)\s*\)""")
+
+# Legacy "responsive-web" client: `,<n>:"ondemand.s"` + `,<n>:"<hash>"` chunk map.
+ON_DEMAND_FILE_REGEX = re.compile(r""",(\d+):["']ondemand\.s["']""")
+ON_DEMAND_HASH_PATTERN = r',{}:"([0-9a-f]+)"'
+
+# The numbered animation SVGs (the page also has loading-x-anim-css / -svgs).
+FRAME_ID_REGEX = re.compile(r"loading-x-anim-\d+")
 
 
 class ClientTransaction:
@@ -39,21 +55,59 @@ class ClientTransaction:
             key_bytes=self.key_bytes, response=self.home_page_response)
 
     async def get_indices(self, home_page_response, session, headers):
-        key_byte_indices = []
         response = self.validate_response(
             home_page_response) or self.home_page_response
-        on_demand_file = ON_DEMAND_FILE_REGEX.search(str(response))
-        if on_demand_file:
-            on_demand_file_url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{on_demand_file.group(1)}a.js"
-            on_demand_file_response = await session.request(method="GET", url=on_demand_file_url, headers=headers)
-            key_byte_indices_match = INDICES_REGEX.finditer(
-                str(on_demand_file_response.text))
-            for item in key_byte_indices_match:
-                key_byte_indices.append(item.group(2))
+        html = str(response)
+        key_byte_indices = (
+            await self._get_indices_xweb(html, session, headers)
+            or await self._get_indices_legacy(html, session, headers))
         if not key_byte_indices:
             raise Exception("Couldn't get KEY_BYTE indices")
-        key_byte_indices = list(map(int, key_byte_indices))
         return key_byte_indices[0], key_byte_indices[1:]
+
+    @staticmethod
+    def _extract_indices(js_text: str):
+        indices = [int(item.group(2)) for item in INDICES_REGEX.finditer(js_text)]
+        return indices if len(indices) >= 2 else None
+
+    @staticmethod
+    async def _fetch_text(session, url, headers):
+        response = await session.request(method="GET", url=url, headers=headers)
+        return str(response.text)
+
+    async def _get_indices_xweb(self, html, session, headers):
+        entry = XWEB_ENTRY_REGEX.search(html)
+        if not entry:
+            return None
+        entry_js = await self._fetch_text(session, XWEB_BASE_URL + entry.group(1), headers)
+
+        startup_dynamic = XWEB_STARTUP_DYNAMIC_REGEX.search(entry_js)
+        if not startup_dynamic:
+            return None
+        startup_dynamic_js = await self._fetch_text(
+            session, XWEB_BASE_URL + "assets/" + startup_dynamic.group(1), headers)
+
+        # Usually exactly one match; keep the first chunk that contains indices.
+        chunks = dict.fromkeys(
+            m.group(1) for m in XWEB_TRANSACTION_CHUNK_REGEX.finditer(startup_dynamic_js))
+        for chunk in chunks:
+            chunk_js = await self._fetch_text(session, XWEB_BASE_URL + "assets/" + chunk, headers)
+            indices = self._extract_indices(chunk_js)
+            if indices:
+                return indices
+        return None
+
+    async def _get_indices_legacy(self, html, session, headers):
+        on_demand_file_index = ON_DEMAND_FILE_REGEX.search(html)
+        if not on_demand_file_index:
+            return None
+        on_demand_hash = re.search(
+            ON_DEMAND_HASH_PATTERN.format(on_demand_file_index.group(1)), html)
+        if not on_demand_hash:
+            return None
+        on_demand_file_url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{on_demand_hash.group(1)}a.js"
+        return self._extract_indices(
+            await self._fetch_text(session, on_demand_file_url, headers))
 
     def validate_response(self, response: bs4.BeautifulSoup):
         if not isinstance(response, bs4.BeautifulSoup):
@@ -74,7 +128,8 @@ class ClientTransaction:
     def get_frames(self, response=None):
         # loading-x-anim-0...loading-x-anim-3
         response = self.validate_response(response) or self.home_page_response
-        return response.select("[id^='loading-x-anim']")
+        return [frame for frame in response.select("svg[id^='loading-x-anim-']")
+                if FRAME_ID_REGEX.fullmatch(frame.get("id", ""))]
 
     def get_2d_array(self, key_bytes: List[Union[float, int]], response, frames: bs4.ResultSet = None):
         if not frames:
